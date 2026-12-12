@@ -1,0 +1,150 @@
+name: Build Fedora 45 NetworkManager RPM repo
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'lnxmaster/**'
+      - '.github/workflows/fedora-rpm-repo.yml'
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: registry.fedoraproject.org/fedora:45
+    outputs:
+      changed: ${{ steps.check.outputs.changed }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install RPM build and repo tools
+        run: |
+          dnf -y install rpm-build dnf5-plugins createrepo_c python3 patch curl
+
+      - name: Download Fedora 45 NetworkManager SRPM and check for changes
+        id: check
+        run: |
+          mkdir -p "$PWD/srpm"
+          dnf download --source --enablerepo=fedora-source,updates-source --destdir="$PWD/srpm" NetworkManager
+          srpm=$(ls "$PWD"/srpm/NetworkManager-*.src.rpm | head -n1)
+          upstream_evr=$(rpm -qp --qf '%{EPOCHNUM}:%{VERSION}-%{RELEASE}\n' "$srpm")
+          patch_sha=$(sha256sum lnxmaster/0001-agent-manager-skip-busy-agent.patch | awk '{print $1}')
+
+          echo "upstream_evr=$upstream_evr" >> "$GITHUB_OUTPUT"
+          echo "patch_sha=$patch_sha" >> "$GITHUB_OUTPUT"
+          echo "srpm=$srpm" >> "$GITHUB_OUTPUT"
+
+          changed=true
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            if curl -fsSL https://matti.github.io/NetworkManager/fedora/45/x86_64/meta.json -o /tmp/prev-meta.json; then
+              prev_evr=$(python3 -c 'import json; print(json.load(open("/tmp/prev-meta.json")).get("upstream_evr", ""))')
+              prev_sha=$(python3 -c 'import json; print(json.load(open("/tmp/prev-meta.json")).get("patch_sha256", ""))')
+              if [ "$prev_evr" = "$upstream_evr" ] && [ "$prev_sha" = "$patch_sha" ]; then
+                changed=false
+              fi
+            fi
+          fi
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+
+      - name: Install SRPM build dependencies and patch spec
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          topdir="$PWD/rpmbuild"
+          mkdir -p "$topdir"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
+          rpm --define "_topdir $topdir" -ivh "${{ steps.check.outputs.srpm }}"
+          dnf builddep -y "$topdir/SPECS/NetworkManager.spec"
+          cp lnxmaster/0001-agent-manager-skip-busy-agent.patch "$topdir/SOURCES/"
+          python3 - "$topdir/SPECS/NetworkManager.spec" <<'PY'
+          import re
+          import sys
+
+          spec_path = sys.argv[1]
+          text = open(spec_path, encoding="utf-8").read()
+          text, count = re.subn(
+              r"(?m)^(Release:\s*)([^\s%]+)(.*)$",
+              r"\g<1>\2.lnxmaster1\3\nPatch9901: 0001-agent-manager-skip-busy-agent.patch",
+              text,
+              count=1,
+          )
+          assert count == 1, f"Expected 1 Release line in {spec_path}, got {count}"
+          open(spec_path, "w", encoding="utf-8").write(text)
+          PY
+          grep -n -E '^(Epoch|Version|Release|Patch9901):' "$topdir/SPECS/NetworkManager.spec"
+
+      - name: Build NetworkManager RPMs
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          topdir="$PWD/rpmbuild"
+          rpmbuild --define "_topdir $topdir" -bb --nocheck "$topdir/SPECS/NetworkManager.spec"
+
+      - name: Build DNF repository metadata
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          topdir="$PWD/rpmbuild"
+          repodir="$PWD/site/fedora/45/x86_64"
+          mkdir -p "$repodir"
+          find "$topdir/RPMS" -type f -name '*.rpm' \
+            ! -name '*-debuginfo-*' ! -name '*-debugsource-*' \
+            -exec cp -v {} "$repodir/" \;
+          createrepo_c "$repodir"
+
+          built_release=$(rpm -qp --qf '%{RELEASE}\n' "$repodir"/NetworkManager-[0-9]*.rpm | head -n1)
+          python3 - "$repodir" "${{ steps.check.outputs.upstream_evr }}" "$built_release" "${{ steps.check.outputs.patch_sha }}" <<'PY'
+          import json
+          import os
+          import sys
+
+          repodir, upstream_evr, built_release, patch_sha = sys.argv[1:5]
+          rpms = sorted(f for f in os.listdir(repodir) if f.endswith(".rpm"))
+          meta = {
+              "upstream_evr": upstream_evr,
+              "built_release": built_release,
+              "patch_sha256": patch_sha,
+              "rpms": rpms,
+          }
+          with open(os.path.join(repodir, "meta.json"), "w", encoding="utf-8") as fh:
+              json.dump(meta, fh, indent=2)
+              fh.write("\n")
+          PY
+
+          cat > "$PWD/site/index.html" <<'HTML'
+          <!doctype html>
+          <html>
+            <head><meta charset="utf-8"><title>matti/NetworkManager Fedora 45 RPM Repo</title></head>
+            <body>
+              <h1>matti/NetworkManager Fedora 45 RPM Repo</h1>
+              <p>Repository baseurl: <code>https://matti.github.io/NetworkManager/fedora/$releasever/$basearch/</code></p>
+              <p><a href="fedora/45/x86_64/meta.json">meta.json</a> | <a href="fedora/45/x86_64/repodata/repomd.xml">repomd.xml</a></p>
+            </body>
+          </html>
+          HTML
+
+      - name: Upload GitHub Pages artifact
+        if: steps.check.outputs.changed == 'true'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    if: needs.build.outputs.changed == 'true'
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

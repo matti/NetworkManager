@@ -1,0 +1,78 @@
+diff --git a/src/core/settings/nm-agent-manager.c b/src/core/settings/nm-agent-manager.c
+index ce7dbab..c894efe 100644
+--- a/src/core/settings/nm-agent-manager.c
++++ b/src/core/settings/nm-agent-manager.c
+@@ -788,6 +788,56 @@ request_add_agents(NMAgentManager *self, Request *req)
+     }
+ }
+ 
++static gboolean
++_req_is_interactive(const Request *req)
++{
++    nm_assert(req && req->request_type == REQUEST_TYPE_CON_GET);
++
++    return NM_FLAGS_ANY(req->con.get.flags,
++                        NM_SECRET_AGENT_GET_SECRETS_FLAG_ALLOW_INTERACTION
++                            | NM_SECRET_AGENT_GET_SECRETS_FLAG_REQUEST_NEW);
++}
++
++static gboolean
++_agent_has_active_interactive_get_request(NMAgentManager *self,
++                                          NMSecretAgent  *agent,
++                                          const Request  *req)
++{
++    NMAgentManagerPrivate *priv = NM_AGENT_MANAGER_GET_PRIVATE(self);
++    Request               *other;
++
++    c_list_for_each_entry (other, &priv->request_lst_head, request_lst) {
++        if (other != req && other->request_type == REQUEST_TYPE_CON_GET && other->current == agent
++            && _req_is_interactive(other) && nm_streq(other->con.path, req->con.path)
++            && nm_streq(other->con.get.setting_name, req->con.get.setting_name))
++            return TRUE;
++    }
++
++    return FALSE;
++}
++
++static void
++_req_skip_busy_agents(Request *req)
++{
++    NMAgentManager *self = req->self;
++
++    if (req->request_type != REQUEST_TYPE_CON_GET || _req_is_interactive(req))
++        return;
++
++    while (req->pending
++           && _agent_has_active_interactive_get_request(self, req->pending->data, req)) {
++        NMSecretAgent *busy_agent = req->pending->data;
++
++        _LOGD(busy_agent,
++              "agent skipped for non-interactive secrets request " LOG_REQ_FMT
++              " (interactive request already pending)",
++              LOG_REQ_ARG(req));
++
++        req->pending = g_slist_delete_link(req->pending, req->pending);
++        g_object_unref(busy_agent);
++    }
++}
++
+ static void
+ request_next_agent(Request *req)
+ {
+@@ -800,6 +850,8 @@ request_next_agent(Request *req)
+     nm_assert(!req->current_call_id);
+     g_clear_object(&req->current);
+ 
++    _req_skip_busy_agents(req);
++
+     if (req->pending) {
+         /* Send the request to the next agent */
+         req->current = req->pending->data;
+@@ -1227,6 +1279,7 @@ _con_get_try_complete_early(Request *req)
+           LOG_REQ_ARG(req));
+ 
+     /* We don't, so ask some agents for additional secrets */
++    _req_skip_busy_agents(req);
+     if (req->con.get.flags & NM_SECRET_AGENT_GET_SECRETS_FLAG_NO_ERRORS && !req->pending) {
+         /* The request initiated from GetSecrets() via DBus,
+          * don't error out if any secrets are missing. */
