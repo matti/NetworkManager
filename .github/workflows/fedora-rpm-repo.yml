@@ -40,9 +40,11 @@ jobs:
           dnf download --source --enablerepo=fedora-source,updates-source --destdir="$PWD/srpm" NetworkManager
           srpm=$(ls "$PWD"/srpm/NetworkManager-*.src.rpm | head -n1)
           upstream_evr=$(rpm -qp --qf '%{EPOCHNUM}:%{VERSION}-%{RELEASE}\n' "$srpm")
+          upstream_release=$(rpm -qp --qf '%{RELEASE}\n' "$srpm")
           patch_sha=$(sha256sum lnxmaster/0001-agent-manager-skip-busy-agent.patch | awk '{print $1}')
 
           echo "upstream_evr=$upstream_evr" >> "$GITHUB_OUTPUT"
+          echo "upstream_release=$upstream_release" >> "$GITHUB_OUTPUT"
           echo "patch_sha=$patch_sha" >> "$GITHUB_OUTPUT"
           echo "srpm=$srpm" >> "$GITHUB_OUTPUT"
 
@@ -66,22 +68,28 @@ jobs:
           rpm --define "_topdir $topdir" -ivh "${{ steps.check.outputs.srpm }}"
           dnf builddep -y "$topdir/SPECS/NetworkManager.spec"
           cp lnxmaster/0001-agent-manager-skip-busy-agent.patch "$topdir/SOURCES/"
-          python3 - "$topdir/SPECS/NetworkManager.spec" <<'PY'
+          python3 - "$topdir/SPECS/NetworkManager.spec" "${{ steps.check.outputs.upstream_release }}" <<'PY'
           import re
           import sys
 
-          spec_path = sys.argv[1]
+          spec_path, upstream_release = sys.argv[1], sys.argv[2]
           text = open(spec_path, encoding="utf-8").read()
           text, count = re.subn(
               r"(?m)^(Release:\s*)([^\s%]+)(.*)$",
-              r"\g<1>\2.lnxmaster1\3\nPatch9901: 0001-agent-manager-skip-busy-agent.patch",
+              r"\g<1>\2.lnxmaster2\3\nPatch9901: 0001-agent-manager-skip-busy-agent.patch",
               text,
               count=1,
           )
           assert count == 1, f"Expected 1 Release line in {spec_path}, got {count}"
+          text, libnm_count = re.subn(
+              r"(?m)^(Requires:\s*%\{name\}-libnm%\{\?_isa\}\s*=\s*%\{epoch\}:%\{version\}-)%\{release\}\s*$",
+              rf"\g<1>{upstream_release}",
+              text,
+          )
+          assert libnm_count >= 1, f"Expected >= 1 libnm Requires lines in {spec_path}, got {libnm_count}"
           open(spec_path, "w", encoding="utf-8").write(text)
           PY
-          grep -n -E '^(Epoch|Version|Release|Patch9901):' "$topdir/SPECS/NetworkManager.spec"
+          grep -n -E '^(Epoch|Version|Release|Patch9901):|libnm%\{\?_isa\}' "$topdir/SPECS/NetworkManager.spec"
 
       - name: Build NetworkManager RPMs
         if: steps.check.outputs.changed == 'true'
@@ -97,7 +105,18 @@ jobs:
           mkdir -p "$repodir"
           find "$topdir/RPMS" -type f -name '*.rpm' \
             ! -name '*-debuginfo-*' ! -name '*-debugsource-*' \
+            ! -name 'NetworkManager-libnm-*' \
             -exec cp -v {} "$repodir/" \;
+          if find "$repodir" -maxdepth 1 -name 'NetworkManager-libnm-*.rpm' | grep -q .; then
+            echo "ERROR: NetworkManager-libnm RPMs must not be shipped (preserve multilib)" >&2
+            exit 1
+          fi
+          nm_reqs=$(rpm -qp --requires "$repodir"/NetworkManager-[0-9]*.rpm)
+          echo "$nm_reqs" | grep -Fx "NetworkManager-libnm(x86-64) = ${{ steps.check.outputs.upstream_evr }}"
+          if echo "$nm_reqs" | grep -Eq 'NetworkManager-libnm.*lnxmaster'; then
+            echo "ERROR: NetworkManager RPM still requires lnxmaster libnm" >&2
+            exit 1
+          fi
           createrepo_c "$repodir"
 
           built_release=$(rpm -qp --qf '%{RELEASE}\n' "$repodir"/NetworkManager-[0-9]*.rpm | head -n1)
